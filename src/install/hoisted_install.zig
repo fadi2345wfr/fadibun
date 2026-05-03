@@ -81,6 +81,21 @@ pub fn installHoistedPackages(
         skip_delete = false;
     }
 
+    // Remove stale packages from workspace `node_modules` directories.
+    // A previous install (especially a package-local one) may have placed packages
+    // inside `packages/<workspace>/node_modules` that the current hoisted layout
+    // no longer expects. Those directories would shadow hoisted copies during
+    // module resolution. The installer only visits trees that still have
+    // dependencies, so stale entries are otherwise never deleted.
+    //
+    // We build the expected set from `original_trees` (pre-filter) on purpose:
+    // with `--filter`, the filtered tree omits excluded workspaces entirely,
+    // but their node_modules still belong to them and must not be touched
+    // based on what the _current_ install would re-create.
+    if (this.lockfile.workspace_paths.count() > 0) {
+        pruneStaleWorkspaceNodeModules(this, original_trees.items, original_tree_dep_ids.items) catch {};
+    }
+
     var summary = PackageInstall.Summary{};
 
     {
@@ -352,6 +367,229 @@ pub fn installHoistedPackages(
     }
 
     return summary;
+}
+
+/// Walks each workspace's `node_modules/` directory on disk and deletes any
+/// package folder the current hoisted tree does not list as belonging there.
+///
+/// Motivates: a previous package-local install (or a manual edit) may have left
+/// `packages/<workspace>/node_modules/<pkg>` behind. When the current install
+/// hoists `<pkg>` to the root, the leftover workspace-local copy shadows the
+/// hoisted one during module resolution. The tree iterator only visits
+/// `node_modules` directories that still contain entries, so those stale
+/// folders are otherwise never seen, let alone removed.
+///
+/// Only operates on top-level entries of each workspace's `node_modules/`
+/// (plus one level into `@scope/` directories). Transitive `node_modules`
+/// nested inside surviving packages are handled by the normal install
+/// verify/uninstall path.
+///
+/// `trees` and `tree_dep_ids` are the **unfiltered** tree buffers captured
+/// before `Lockfile.filter()` runs. Using the unfiltered layout matters: with
+/// `bun install --filter <subset>`, the filtered tree omits excluded
+/// workspaces, but those workspaces' node_modules still belong to them and we
+/// must only remove entries that are genuinely not placed anywhere by the
+/// lockfile — not everything the current install happens to skip.
+fn pruneStaleWorkspaceNodeModules(
+    this: *PackageManager,
+    trees: []const Lockfile.Tree,
+    tree_dep_ids: []const install.DependencyID,
+) !void {
+    if (trees.len == 0) return;
+
+    const lockfile = this.lockfile;
+    const string_buf = lockfile.buffers.string_bytes.items;
+    const deps = lockfile.buffers.dependencies.items;
+    const resolutions = lockfile.buffers.resolutions.items;
+    const pkg_resolutions = lockfile.packages.items(.resolution);
+
+    var arena = std.heap.ArenaAllocator.init(this.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    // Build a lookup from workspace package id → filesystem-relative path of
+    // the workspace. We need this because a tree whose `dependency_id` points
+    // to a workspace dep represents that workspace's `node_modules`, but the
+    // tree's iterator path uses the dependency's **package name**
+    // (`node_modules/@repro/backend/node_modules`) whereas on disk the
+    // workspace lives at its filesystem path (`packages/backend/node_modules`).
+    var workspace_fs_path_by_pkg_id = std.AutoHashMap(PackageID, []const u8).init(scratch);
+    {
+        const workspace_hashes = lockfile.workspace_paths.keys();
+        const workspace_paths = lockfile.workspace_paths.values();
+        for (workspace_hashes, workspace_paths) |name_hash, ws_path| {
+            const pkg_id = lockfile.getWorkspacePackageID(name_hash);
+            if (pkg_id == 0) continue; // getWorkspacePackageID returns 0 when not found.
+            const fs_path = ws_path.slice(string_buf);
+            if (fs_path.len == 0) continue;
+            try workspace_fs_path_by_pkg_id.put(pkg_id, fs_path);
+        }
+    }
+
+    if (workspace_fs_path_by_pkg_id.count() == 0) return;
+
+    // Map of workspace filesystem-relative `node_modules` path (posix
+    // separators) to the set of folder names the tree places directly in that
+    // directory. Only workspace-scope trees are indexed — transitive nested
+    // trees aren't workspace node_modules we need to prune.
+    var expected_by_ws_path = bun.StringArrayHashMap(bun.StringHashMap(void)).init(scratch);
+
+    for (trees) |tree| {
+        // Only trees whose `dependency_id` resolves to a workspace package
+        // correspond to a workspace's `node_modules` directory.
+        if (tree.dependency_id == install.invalid_dependency_id) continue;
+        if (tree.dependency_id == Lockfile.Tree.root_dep_id) continue;
+        if (tree.dependency_id >= deps.len) continue;
+        if (tree.dependency_id >= resolutions.len) continue;
+
+        const pkg_id = resolutions[tree.dependency_id];
+        if (pkg_id >= pkg_resolutions.len) continue;
+        if (pkg_resolutions[pkg_id].tag != .workspace) continue;
+
+        const ws_fs_path = workspace_fs_path_by_pkg_id.get(pkg_id) orelse continue;
+
+        const key = try workspaceNodeModulesKey(scratch, ws_fs_path);
+
+        const gop = try expected_by_ws_path.getOrPut(key);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = bun.StringHashMap(void).init(scratch);
+        }
+
+        const tree_deps = tree.dependencies.get(tree_dep_ids);
+        for (tree_deps) |dep_id| {
+            if (dep_id >= deps.len) continue;
+            const dep_name = deps[dep_id].name.slice(string_buf);
+            if (dep_name.len == 0) continue;
+            try gop.value_ptr.put(try scratch.dupe(u8, dep_name), {});
+        }
+    }
+
+    // For each workspace, walk its node_modules and drop any entry that the
+    // tree layout doesn't place there. A workspace with no tree entry in the
+    // lockfile (no deps anywhere in the layout) still gets walked — empty
+    // expected set means every non-dotfile entry is stale, which matches the
+    // reported bug: a leftover workspace-local package after everything
+    // hoisted out.
+    const workspace_paths = lockfile.workspace_paths.values();
+    for (workspace_paths) |ws_path_str| {
+        const ws_path = ws_path_str.slice(string_buf);
+        if (ws_path.len == 0) continue;
+
+        const key = try workspaceNodeModulesKey(scratch, ws_path);
+        const expected: ?*const bun.StringHashMap(void) = if (expected_by_ws_path.getPtr(key)) |p| p else null;
+
+        pruneNodeModulesAt(key, expected) catch continue;
+    }
+}
+
+/// Builds the normalized `<ws_path>/node_modules` key used both to index the
+/// expected-set map and to look it up during the walk. Must be the single
+/// source of truth for that string so the two call sites cannot silently
+/// diverge — a mismatch would route pruning through the `expected == null`
+/// branch and `deleteTree` legitimate entries.
+fn workspaceNodeModulesKey(allocator: std.mem.Allocator, ws_path: []const u8) ![]u8 {
+    // Tolerate a stray trailing slash (either separator) from unusual lockfile
+    // sources, then append `/node_modules`.
+    var trimmed = ws_path;
+    if (trimmed.len > 0 and (trimmed[trimmed.len - 1] == '/' or trimmed[trimmed.len - 1] == '\\')) {
+        trimmed = trimmed[0 .. trimmed.len - 1];
+    }
+    const key = try std.fmt.allocPrint(allocator, "{s}/node_modules", .{trimmed});
+    // The on-disk walk uses the returned string as-is, so on Windows we
+    // normalize any backslash separators that snuck in to forward slashes — the
+    // kernel accepts either, but the hash lookup needs a canonical form.
+    if (comptime Environment.isWindows) {
+        bun.path.dangerouslyConvertPathToPosixInPlace(u8, key);
+    }
+    return key;
+}
+
+/// Opens `<cwd>/<rel_path>` and removes each top-level directory entry whose
+/// name is not present in `expected`. Also descends one level into `@scope/`
+/// directories so scoped packages are handled. Missing directories are
+/// ignored — nothing to prune.
+fn pruneNodeModulesAt(
+    rel_path: []const u8,
+    expected: ?*const bun.StringHashMap(void),
+) !void {
+    const cwd = bun.FD.cwd();
+
+    var dir = switch (bun.openDirForIteration(cwd, rel_path)) {
+        .result => |fd| fd,
+        .err => return,
+    };
+    defer dir.close();
+
+    var iter = bun.DirIterator.iterate(dir, .u8);
+    while (iter.next().unwrap() catch return) |entry| {
+        const name = entry.name.slice();
+        if (name.len == 0) continue;
+        // Skip hidden / metadata entries (`.bin`, `.cache`, `.modules.yaml`, etc.)
+        if (name[0] == '.') continue;
+
+        if (name[0] == '@') {
+            // Scoped package directory. Recurse one level to look at `@scope/<pkg>`
+            // entries; the expected set stores them as `@scope/pkg`.
+            pruneScopedNodeModules(dir, name, expected) catch continue;
+            continue;
+        }
+
+        if (expected) |exp| {
+            if (exp.contains(name)) continue;
+        }
+
+        // Not expected — delete.
+        dir.deleteTree(name) catch {};
+    }
+}
+
+fn pruneScopedNodeModules(
+    parent_dir: bun.FD,
+    scope: []const u8,
+    expected: ?*const bun.StringHashMap(void),
+) !void {
+    var scope_dir = switch (bun.openDirForIteration(parent_dir, scope)) {
+        .result => |fd| fd,
+        .err => return,
+    };
+    defer scope_dir.close();
+
+    var has_remaining: bool = false;
+    var iter = bun.DirIterator.iterate(scope_dir, .u8);
+    while (iter.next().unwrap() catch return) |entry| {
+        const name = entry.name.slice();
+        if (name.len == 0) continue;
+        if (name[0] == '.') {
+            has_remaining = true;
+            continue;
+        }
+
+        var full_name_buf: bun.PathBuffer = undefined;
+        @memcpy(full_name_buf[0..scope.len], scope);
+        full_name_buf[scope.len] = '/';
+        @memcpy(full_name_buf[scope.len + 1 ..][0..name.len], name);
+        const full_name = full_name_buf[0 .. scope.len + 1 + name.len];
+
+        if (expected) |exp| {
+            if (exp.contains(full_name)) {
+                has_remaining = true;
+                continue;
+            }
+        }
+
+        scope_dir.deleteTree(name) catch {
+            has_remaining = true;
+        };
+    }
+
+    // If the scope directory ended up empty, remove it so it doesn't linger.
+    if (!has_remaining) {
+        var scope_z_buf: bun.PathBuffer = undefined;
+        @memcpy(scope_z_buf[0..scope.len], scope);
+        scope_z_buf[scope.len] = 0;
+        const scope_z = scope_z_buf[0..scope.len :0];
+        _ = bun.sys.rmdirat(parent_dir, scope_z);
+    }
 }
 
 const std = @import("std");
