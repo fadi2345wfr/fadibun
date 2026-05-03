@@ -854,10 +854,25 @@ pub fn installIsolatedPackages(
     //
     // Eligibility propagates: an entry is only global-store-eligible (hash != 0)
     // when the package itself comes from an immutable cache (npm/git/tarball,
-    // unpatched, no lifecycle scripts) *and* every dependency it links to is
-    // also eligible. The second condition matters because dep symlinks live
-    // inside the global entry; baking a project-local path (workspace, folder)
-    // into a shared directory would break for every other consumer.
+    // unpatched, no lifecycle scripts, does not ship TypeScript declarations)
+    // *and* every dependency it links to is also eligible. The dep-closure
+    // condition matters because dep symlinks live inside the global entry;
+    // baking a project-local path (workspace, folder) into a shared directory
+    // would break for every other consumer.
+    //
+    // The "ships TypeScript declarations" carve-out exists because TypeScript
+    // resolves peer type references (e.g. `React.FunctionComponent` inside a
+    // package's `.d.ts` that never declares `@types/react` as a peerDep) by
+    // walking `node_modules` ancestors from the file's *realpath*. A package
+    // in `<cache>/links/<pkg>@<ver>-<hash>/` has no ancestor `node_modules`
+    // under which the project's `@types/*` devDependencies are visible, so
+    // the peer type silently resolves to `any`. Keeping type-shipping
+    // packages project-local puts their realpath back under
+    // `node_modules/.bun/<pkg>@<ver>/`, whose ancestor walk reaches the
+    // hidden hoisted layer at `node_modules/.bun/node_modules/`.
+    var pkg_ships_types_cache: std.AutoHashMapUnmanaged(PackageID, bool) = .empty;
+    defer pkg_ships_types_cache.deinit(manager.allocator);
+
     const WyhashWriter = struct {
         hasher: *std.hash.Wyhash,
         const E = error{};
@@ -974,6 +989,15 @@ pub fn installIsolatedPackages(
                             if (lockfile.hasTrustedDependency(dep_name, &pkg_res) or
                                 trusted_from_update.contains(@truncate(dep_name_hash)))
                             {
+                                break :eligible false;
+                            }
+                            if (packageShipsTypeDeclarations(manager, pkg_id, &pkg_ships_types_cache)) {
+                                // See the block comment on the eligibility DFS: a
+                                // package whose `.d.ts` references peer types it
+                                // never declared (the usual React-component pattern)
+                                // needs its realpath to sit under the project's
+                                // `node_modules/.bun/` so TypeScript's ancestor walk
+                                // can reach the hidden hoisted `@types/*` layer.
                                 break :eligible false;
                             }
                             break :eligible true;
@@ -1927,15 +1951,347 @@ pub fn installIsolatedPackages(
     }
 }
 
+/// Does the package at `pkg_id` expose TypeScript declarations to
+/// consumers?
+///
+/// Runs the same resolution algorithm TypeScript uses to discover a
+/// package's declarations (modelled on arethetypeswrong.github.io), on
+/// the extracted `<cache>/<folder>/package.json`:
+///
+///   1. If `"exports"` is set, walk the conditional-exports tree for the
+///      `"."` subpath with condition priority `[types, import, require,
+///      default]` — the same order `tsc --moduleResolution node16/bundler`
+///      uses when `"types"` is in its condition set. If the first string
+///      target reached is a declaration file, or has a sibling declaration
+///      file, the package exposes types.
+///   2. Otherwise, check top-level `"types"` / `"typings"` — resolve the
+///      path relative to the package root and apply the same is-or-has-
+///      sibling-declaration rule.
+///   3. Otherwise, if `"typesVersions"` is present and non-empty, TS
+///      treats the package as type-shipping regardless of subpath content
+///      (it'll pick the matching range and look up subpaths there).
+///   4. Otherwise, fall back to implicit `index.d.ts` in the package
+///      root (the conventional no-`exports` / no-`types` path).
+///
+/// Any positive hit means the package's declaration file(s) are what a
+/// consuming TypeScript project would try to resolve. If the package's
+/// realpath sits in `<cache>/links/<pkg>@<ver>-<hash>/`, that declaration
+/// file's ancestor walk for peer types (`React`, `csstype`, etc.) never
+/// reaches the project's `@types/*` — which is the #29727 regression. So
+/// any type-exposing package is forced project-local.
+///
+/// Results are memoized in `cache`; each distinct package is resolved at
+/// most once per install.
+///
+/// Cold-cache / frozen-lockfile caveat: on a `--frozen-lockfile` install
+/// with an empty `<cache>/<folder>/`, the eligibility DFS runs before
+/// extraction has populated the per-package cache. We can't consult the
+/// npm registry manifest either — Bun fetches the `install-v1+json`
+/// manifest, which strips `"types"`/`"typings"`/`"exports"` from each
+/// version. When the package.json can't be read, we conservatively
+/// report "ineligible" (the package materializes project-locally on this
+/// install; a subsequent warm-cache install recomputes the real answer).
+/// The alternative — defaulting to eligible — silently routes type-
+/// shipping packages into the global store and resurrects #29727 for
+/// every CI runner that hits the no-diff path.
+fn packageShipsTypeDeclarations(
+    manager: *PackageManager,
+    pkg_id: PackageID,
+    cache: *std.AutoHashMapUnmanaged(PackageID, bool),
+) bool {
+    const gop = bun.handleOom(cache.getOrPut(manager.allocator, pkg_id));
+    if (gop.found_existing) return gop.value_ptr.*;
+    gop.value_ptr.* = false;
+
+    const pkgs = manager.lockfile.packages.slice();
+    const pkg_names = pkgs.items(.name);
+    const pkg_resolutions = pkgs.items(.resolution);
+    const string_buf = manager.lockfile.buffers.string_bytes.items;
+
+    const pkg_res: Resolution = pkg_resolutions[pkg_id];
+    var folder_buf: bun.PathBuffer = undefined;
+    const folder: [:0]const u8 = switch (pkg_res.tag) {
+        .npm => manager.cachedNPMPackageFolderNamePrint(
+            &folder_buf,
+            pkg_names[pkg_id].slice(string_buf),
+            pkg_res.value.npm.version,
+            null,
+        ),
+        .git => PackageManager.cachedGitFolderNamePrint(&folder_buf, manager.lockfile.str(&pkg_res.value.git.resolved), null),
+        .github => PackageManager.cachedGitHubFolderNamePrint(&folder_buf, manager.lockfile.str(&pkg_res.value.github.resolved), null),
+        .local_tarball => PackageManager.cachedTarballFolderNamePrint(&folder_buf, manager.lockfile.str(&pkg_res.value.local_tarball), null),
+        .remote_tarball => PackageManager.cachedTarballFolderNamePrint(&folder_buf, manager.lockfile.str(&pkg_res.value.remote_tarball), null),
+        else => return false,
+    };
+
+    const cache_dir, const cache_dir_path = manager.getCacheDirectoryAndAbsPath();
+    defer cache_dir_path.deinit();
+
+    var rel: bun.RelPath(.{ .sep = .auto }) = .from(folder);
+    defer rel.deinit();
+    rel.append("package.json");
+
+    const source_bytes = switch (bun.sys.File.readFrom(cache_dir, rel.sliceZ(), manager.allocator)) {
+        .result => |b| b,
+        .err => {
+            // See the cold-cache caveat above. Conservative memoize —
+            // the package goes project-local on this install and the
+            // next install re-runs the full resolver against a warm
+            // cache.
+            gop.value_ptr.* = true;
+            return true;
+        },
+    };
+    defer manager.allocator.free(source_bytes);
+
+    gop.value_ptr.* = resolvePackageExposesTypes(source_bytes, cache_dir, folder);
+    return gop.value_ptr.*;
+}
+
+const type_decl_extensions = [_][]const u8{ ".d.ts", ".d.mts", ".d.cts" };
+/// TS pairs JS extensions with declaration file extensions when falling
+/// back to sibling lookup: `foo.js` ↔ `foo.d.ts`, `foo.mjs` ↔ `foo.d.mts`,
+/// `foo.cjs` ↔ `foo.d.cts`. Source-file extensions (`.ts`, `.mts`, `.cts`,
+/// `.tsx`) are themselves type-carrying, handled in `pathExposesTypes`.
+const js_to_dts_pairs = [_]struct { js: []const u8, dts: []const u8 }{
+    .{ .js = ".mjs", .dts = ".d.mts" },
+    .{ .js = ".cjs", .dts = ".d.cts" },
+    .{ .js = ".js", .dts = ".d.ts" },
+    .{ .js = ".jsx", .dts = ".d.ts" },
+};
+
+/// The ATW-style resolver. Parses `package.json` and applies the same
+/// entry-point resolution rules TypeScript uses, returning true if any
+/// resolved path produces (or has a sibling) declaration file. See
+/// `packageShipsTypeDeclarations` for the scenarios each branch covers.
+fn resolvePackageExposesTypes(source_bytes: []const u8, cache_dir: FD, folder: []const u8) bool {
+    var arena = std.heap.ArenaAllocator.init(bun.default_allocator);
+    defer arena.deinit();
+    const arena_allocator = arena.allocator();
+
+    var log_sink: logger.Log = .init(arena_allocator);
+    defer log_sink.deinit();
+
+    const source = logger.Source.initPathString("package.json", source_bytes);
+
+    install.initializeStore();
+    const json = JSON.parsePackageJSONUTF8(&source, &log_sink, arena_allocator) catch |err| switch (err) {
+        // OOM aborts the process rather than being swallowed into a
+        // mis-classification. Any other parse error (truncated, garbled,
+        // or just not JSON) is treated conservatively — the package is
+        // kept project-local, same as when the file itself can't be
+        // read. Returning `false` here would quietly route a type-
+        // shipping package with a corrupted cache into the global
+        // store, resurrecting #29727 for that subset.
+        error.OutOfMemory => bun.outOfMemory(),
+        else => return true,
+    };
+
+    // 1. `"exports"` — walk the conditional tree for the `.` subpath
+    //    with types-priority conditions.
+    if (json.asProperty("exports")) |prop| {
+        if (exportsExposesTypes(prop.expr, cache_dir, folder, arena_allocator)) return true;
+        // When `exports` is set, per the Node resolution spec only
+        // subpaths listed there are visible to consumers — `types` /
+        // `typings` / `typesVersions` / implicit `index.d.ts` are NOT
+        // consulted. Fall through to return false.
+        return false;
+    }
+
+    // 2. Top-level `"types"` / `"typings"` — TS honors `types` first,
+    //    then `typings` (the legacy name) when no `exports`.
+    inline for (.{ "types", "typings" }) |field| {
+        if (json.asProperty(field)) |prop| {
+            if (prop.expr.asString(arena_allocator)) |s| {
+                if (pathExposesTypes(s, cache_dir, folder)) return true;
+            }
+        }
+    }
+
+    // 3. `"typesVersions"` — presence-only. TS resolves subpaths through
+    //    whichever version range matches the consumer's TS version; we
+    //    have no TS version to match here, so treat any non-empty map as
+    //    a type-shipping signal.
+    if (json.asProperty("typesVersions")) |prop| {
+        if (prop.expr.data == .e_object and prop.expr.data.e_object.properties.len > 0) return true;
+    }
+
+    // 4. Implicit `index.d.ts` — the no-`exports`/no-`types` fallback.
+    if (cacheFileExists(cache_dir, folder, "index.d.ts")) return true;
+
+    return false;
+}
+
+/// Resolve the `.` subpath of an `"exports"` tree with condition priority
+/// `[types, import, require, default]` and check the resolved target.
+/// Returns true iff the target path (or one of its declaration siblings)
+/// exists in the extracted cache.
+fn exportsExposesTypes(expr: bun.js_parser.Expr, cache_dir: FD, folder: []const u8, allocator: std.mem.Allocator) bool {
+    // `exports` can be:
+    //   "exports": "./index.js"                       → string (shorthand for `.`)
+    //   "exports": [ ... ]                            → array of fallbacks (shorthand for `.`)
+    //   "exports": { ".": ..., "./sub": ... }         → subpath map
+    //   "exports": { "import": ..., "require": ... }  → condition map (shorthand for `.`)
+    const root_target: bun.js_parser.Expr = switch (expr.data) {
+        .e_string, .e_array => expr,
+        .e_object => |obj| blk: {
+            var has_dot_keys = false;
+            var dot_value: ?bun.js_parser.Expr = null;
+            for (obj.properties.slice()) |prop| {
+                const key = prop.key orelse continue;
+                if (key.data != .e_string) continue;
+                const s = key.data.e_string.data;
+                if (s.len > 0 and s[0] == '.') {
+                    has_dot_keys = true;
+                    if (s.len == 1) dot_value = prop.value;
+                }
+            }
+            // If every key is a subpath (`./x`), the map is purely a
+            // subpath map and only the `.` entry resolves to the root.
+            // Otherwise the whole object is the condition tree for `.`.
+            break :blk if (has_dot_keys) (dot_value orelse return false) else expr;
+        },
+        else => return false,
+    };
+
+    return resolveTargetExposesTypes(root_target, cache_dir, folder, allocator, 0);
+}
+
+/// Walk a conditional-exports target (string, array, or condition object)
+/// looking for a resolvable declaration file. Mirrors the Node.js
+/// `PACKAGE_EXPORTS_RESOLVE` + `PACKAGE_TARGET_RESOLVE` algorithms, with
+/// condition priority set to prefer `"types"` the way `tsc` does when
+/// `types` is in the condition set.
+fn resolveTargetExposesTypes(
+    target: bun.js_parser.Expr,
+    cache_dir: FD,
+    folder: []const u8,
+    allocator: std.mem.Allocator,
+    depth: u8,
+) bool {
+    if (depth > 16) return false;
+    switch (target.data) {
+        .e_string => |str| {
+            if (str.data.len == 0) return false;
+            return pathExposesTypes(str.data, cache_dir, folder);
+        },
+        .e_array => |array| {
+            // Fallback array: try each alternative in order; the first
+            // resolvable target wins. For our yes/no question the order
+            // doesn't matter — any alternative exposing types is enough.
+            for (array.items.slice()) |item| {
+                if (resolveTargetExposesTypes(item, cache_dir, folder, allocator, depth + 1)) return true;
+            }
+            return false;
+        },
+        .e_object => |obj| {
+            // Condition object: the Node spec says walk keys in
+            // declaration order, descending into the first key whose
+            // condition matches. TS treats `"types"` as its highest
+            // priority condition, then falls back to the module-system
+            // conditions. Our "does it expose types at all" question
+            // isn't order-sensitive in the same way the runtime
+            // resolver is: we just need to know whether ANY condition
+            // branch leads to a declaration file. So try `"types"`
+            // first (the fast path for dual-package type entry points)
+            // and fall back to all other conditions.
+            for (obj.properties.slice()) |prop| {
+                const key = prop.key orelse continue;
+                const value = prop.value orelse continue;
+                if (key.data != .e_string) continue;
+                if (key.data.e_string.eqlComptime("types")) {
+                    if (resolveTargetExposesTypes(value, cache_dir, folder, allocator, depth + 1)) return true;
+                }
+            }
+            for (obj.properties.slice()) |prop| {
+                const key = prop.key orelse continue;
+                const value = prop.value orelse continue;
+                if (key.data != .e_string) continue;
+                if (key.data.e_string.eqlComptime("types")) continue;
+                if (resolveTargetExposesTypes(value, cache_dir, folder, allocator, depth + 1)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// A path exposes TS types if it IS a declaration file (`.d.ts` /
+/// `.d.mts` / `.d.cts`) or a TS source file (`.ts` / `.tsx` / `.mts` /
+/// `.cts`), OR its JS sibling has a matching declaration file on disk.
+fn pathExposesTypes(path: []const u8, cache_dir: FD, folder: []const u8) bool {
+    if (path.len == 0) return false;
+
+    // Normalize leading "./"
+    const rel = if (bun.strings.hasPrefixComptime(path, "./")) path[2..] else path;
+
+    // Strip any trailing "/" — `"types": "./dist/"` points at a directory
+    // whose resolver fallback is implicit `index.d.ts` inside it.
+    if (rel.len > 0 and rel[rel.len - 1] == '/') {
+        const dir = rel[0 .. rel.len - 1];
+        return cacheFileExistsJoin(cache_dir, folder, dir, "index.d.ts");
+    }
+
+    // Extension-carrying paths:
+    for (type_decl_extensions) |ext| {
+        if (bun.strings.endsWith(rel, ext)) {
+            return cacheFileExists(cache_dir, folder, rel);
+        }
+    }
+    // TypeScript source files are themselves typed — the bundler/tsgo
+    // resolver picks them up directly.
+    for ([_][]const u8{ ".ts", ".tsx", ".mts", ".cts" }) |ext| {
+        if (bun.strings.endsWith(rel, ext)) {
+            return cacheFileExists(cache_dir, folder, rel);
+        }
+    }
+    // JavaScript paths → look for the parallel declaration file.
+    for (js_to_dts_pairs) |pair| {
+        if (bun.strings.endsWith(rel, pair.js)) {
+            const stem_len = rel.len - pair.js.len;
+            var buf: bun.PathBuffer = undefined;
+            @memcpy(buf[0..stem_len], rel[0..stem_len]);
+            @memcpy(buf[stem_len..][0..pair.dts.len], pair.dts);
+            const sibling = buf[0 .. stem_len + pair.dts.len];
+            return cacheFileExists(cache_dir, folder, sibling);
+        }
+    }
+    // Extensionless: could be a directory-as-entry-point with implicit
+    // `index.d.ts`, or a TypeScript subpath target ("exports": "./src").
+    if (cacheFileExistsJoin(cache_dir, folder, rel, "index.d.ts")) return true;
+    inline for (.{ ".d.ts", ".d.mts", ".d.cts" }) |ext| {
+        var buf: bun.PathBuffer = undefined;
+        @memcpy(buf[0..rel.len], rel);
+        @memcpy(buf[rel.len..][0..ext.len], ext);
+        const with_ext = buf[0 .. rel.len + ext.len];
+        if (cacheFileExists(cache_dir, folder, with_ext)) return true;
+    }
+    return false;
+}
+
+fn cacheFileExists(cache_dir: FD, folder: []const u8, subpath: []const u8) bool {
+    var buf: bun.PathBuffer = undefined;
+    const joined = std.fmt.bufPrintZ(&buf, "{s}/{s}", .{ folder, subpath }) catch return false;
+    return bun.sys.existsAt(cache_dir, joined);
+}
+
+fn cacheFileExistsJoin(cache_dir: FD, folder: []const u8, dir: []const u8, file: []const u8) bool {
+    var buf: bun.PathBuffer = undefined;
+    const joined = std.fmt.bufPrintZ(&buf, "{s}/{s}/{s}", .{ folder, dir, file }) catch return false;
+    return bun.sys.existsAt(cache_dir, joined);
+}
+
 const std = @import("std");
 
 const bun = @import("bun");
 const Environment = bun.Environment;
 const FD = bun.FD;
 const Global = bun.Global;
+const JSON = bun.json;
 const OOM = bun.OOM;
 const Output = bun.Output;
 const Progress = bun.Progress;
+const logger = bun.logger;
 const sys = bun.sys;
 const Command = bun.cli.Command;
 
