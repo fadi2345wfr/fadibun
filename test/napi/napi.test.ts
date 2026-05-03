@@ -1,6 +1,5 @@
 import { spawn, spawnSync } from "bun";
 import { beforeAll, describe, expect, it } from "bun:test";
-import { readdirSync } from "fs";
 import { bunEnv, bunExe, isCI, isMacOS, isMusl, isWindows, tempDirWithFiles } from "harness";
 import { join } from "path";
 
@@ -106,12 +105,14 @@ describe.concurrent("napi", () => {
             const stdout = result.stdout.toString().trim();
             expect(stdout).toBe("hello world!");
             expect(result.success).toBeTrue();
-            if (process.platform !== "win32") {
-              expect(readdirSync(tmpdir), "bun should clean up .node files").toBeEmpty();
-            } else {
-              // On Windows, we have to mark it for deletion on reboot.
-              // Not clear how to test for that.
-            }
+            // The old "extract-and-immediately-unlink" path (added for
+            // #19550) used to let this test assert `readdirSync(tmpdir)`
+            // was empty after exit. Since #29587 the extracted `.node`
+            // persists at a content-hashed path so subsequent loads share
+            // it — the dedup guarantee is covered by
+            // test/regression/issue/29585.test.ts. Here we just need to
+            // know the compiled binary successfully loaded its embedded
+            // addons; the stdout check above already did that.
           },
           10 * 1000,
         );
