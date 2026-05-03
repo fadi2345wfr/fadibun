@@ -1815,20 +1815,31 @@ pub const AnsiRenderer = struct {
             }
             // http(s) URL that the CLI pre-scan pass already downloaded
             // to a temp file → send via Kitty's t=f against that path.
+            // Check the file signature because URL extensions aren't
+            // trustworthy — and so JPEG/GIF/WebP fall through to the
+            // URL-label fallback instead of getting sent to Kitty as
+            // f=100 (PNG), which shows as a broken image indicator.
             if (self.theme.remote_image_paths) |map| {
-                if ((bun.strings.startsWith(src.?, "http://") or
-                    bun.strings.startsWith(src.?, "https://")))
+                // Case-insensitive scheme check per RFC 3986 §3.1 to
+                // stay consistent with the pre-scan filter in
+                // `prefetchRemoteImages` (which also downloads uppercase
+                // schemes) — otherwise a downloaded `HTTP://…` URL
+                // would never be looked up in the map.
+                if (bun.strings.startsWithCaseInsensitiveAscii(src.?, "http://") or
+                    bun.strings.startsWithCaseInsensitiveAscii(src.?, "https://"))
                 {
-                    if (map.get(src.?)) |local_path| {
+                    if (map.get(src.?)) |local_path| if (isPngFile(local_path)) {
                         self.emitKittyImageFile(local_path);
                         return;
-                    }
+                    };
                 }
             }
             if (resolveLocalImagePath(src.?, self.allocator, self.theme.image_base_dir)) |abs_path| {
                 defer self.allocator.free(abs_path);
-                self.emitKittyImageFile(abs_path);
-                return;
+                if (isPngFile(abs_path)) {
+                    self.emitKittyImageFile(abs_path);
+                    return;
+                }
             }
         }
 
@@ -1846,9 +1857,13 @@ pub const AnsiRenderer = struct {
         // Also skip when we're inside an enclosing link span
         // (`[![alt](img)](url)`) — emitting our own OSC 8 would overwrite
         // the outer link destination for subsequent text on that line.
+        // Case-insensitive: the data: scheme is matched without regard to
+        // case per RFC 3986 §3.1, and a lowercase-only check would let
+        // `![alt](DATA:image/png;base64,…)` slip through into the URL
+        // fallback or OSC 8 and dump a megabyte of base64 into the output.
+        const is_data_url = has_src and bun.strings.startsWithCaseInsensitiveAscii(src.?, "data:");
         const link_ok = self.theme.colors and self.theme.hyperlinks and has_src and
-            self.link_depth == 0 and
-            !bun.strings.startsWith(src.?, "data:");
+            self.link_depth == 0 and !is_data_url;
         if (link_ok) {
             self.writeRawNoColor("\x1b]8;;");
             self.writeRawNoColor(src.?);
@@ -1873,7 +1888,50 @@ pub const AnsiRenderer = struct {
         self.reapplyStyles();
         if (link_ok) {
             self.writeRawNoColor("\x1b]8;;\x1b\\");
+        } else if (has_src and !is_data_url and self.link_depth == 0 and
+            !self.in_cell and self.heading_level == 0)
+        {
+            // OSC 8 isn't being emitted — either hyperlinks are off, or
+            // colors are off, or the terminal wouldn't honour them. Show
+            // the URL in dim parens after the alt text so the user can
+            // still see where the image lives, matching the link-fallback
+            // format from leaveSpan(.a). Skipped for data: URIs (megabyte
+            // base64 payloads would dominate the output), for images
+            // inside an enclosing link span (the outer link already shows
+            // its own URL), and inside table cells / headings where the
+            // structural width machinery would count the URL in the
+            // cell/underline size and blow out the layout.
+            self.writeStyled(color(.dim), " (");
+            self.writeStyled("", src.?);
+            self.writeStyled(color(.dim), ")");
+            self.writeStyled("\x1b[39m\x1b[22m", "");
+            self.reapplyStyles();
         }
+    }
+
+    /// Cap the column budget we hand Kitty so a large image gets scaled
+    /// to the current terminal width instead of overflowing the screen.
+    /// Returns the number of terminal cells the image is allowed to
+    /// occupy, or 0 when wrapping is disabled (theme.columns == 0) —
+    /// in which case emitKittyImage* omits `c=` and lets the terminal
+    /// render at the image's native size.
+    ///
+    /// Uses `max(self.col, indent)` rather than just the block indent so
+    /// an inline image preceded by text on the same line
+    /// (`prefix ![](./img.png)`) gets scaled to the REMAINING line width,
+    /// not the full indent-relative budget. self.col already accounts for
+    /// the active indent because writeIndent() advances col past it, and
+    /// the max() keeps us safe for standalone images at col == 0.
+    ///
+    /// In a deeply-indented layout where the cursor already sits at the
+    /// terminal's right edge, we still cap at 1 cell so the terminal
+    /// scales the image down to a single column rather than falling back
+    /// to native size and blowing out the screen.
+    fn kittyColumnBudget(self: *AnsiRenderer) u32 {
+        if (self.theme.columns == 0) return 0;
+        const used = @max(self.col, self.currentIndent());
+        const budget = @as(u32, self.theme.columns) -| used;
+        return @max(@as(u32, 1), budget);
     }
 
     /// Emit a Kitty Graphics Protocol transmit-and-display sequence for
@@ -1889,7 +1947,7 @@ pub const AnsiRenderer = struct {
         };
         defer self.allocator.free(encoded);
         _ = bun.base64.encode(encoded, path);
-        self.writeRawNoColor("\x1b_Ga=T,t=f,f=100,q=2;");
+        self.writeKittyApcHeader("t=f");
         self.writeRawNoColor(encoded);
         self.writeRawNoColor("\x1b\\");
         self.writeRaw("\n");
@@ -1905,13 +1963,33 @@ pub const AnsiRenderer = struct {
     /// `base64_payload` is already the base64 body of a `data:image/png`
     /// URL, so we forward it as-is — no temp file, no re-encoding.
     fn emitKittyImageDirect(self: *AnsiRenderer, base64_payload: []const u8) void {
-        self.writeRawNoColor("\x1b_Ga=T,t=d,f=100,q=2;");
+        self.writeKittyApcHeader("t=d");
         self.writeRawNoColor(base64_payload);
         self.writeRawNoColor("\x1b\\");
         self.writeRaw("\n");
         self.col = 0;
         self.last_was_newline = true;
         self.writeIndent();
+    }
+
+    /// Write the opening chunk of a Kitty Graphics APC sequence:
+    /// `ESC _ G a=T,<transmit>,f=100,q=2[,c=<cols>] ;`. The column
+    /// cap (`c=<cols>`) tells the terminal to display the image in at
+    /// most N cells across, scaling it down and preserving aspect ratio
+    /// — without this, large-dimension images overflow the screen.
+    /// When wrapping is disabled (theme.columns == 0) the `c=` field is
+    /// omitted and the terminal renders at native size.
+    fn writeKittyApcHeader(self: *AnsiRenderer, transmit: []const u8) void {
+        self.writeRawNoColor("\x1b_Ga=T,");
+        self.writeRawNoColor(transmit);
+        self.writeRawNoColor(",f=100,q=2");
+        const cols = self.kittyColumnBudget();
+        if (cols > 0) {
+            var buf: [16]u8 = undefined;
+            const slice = std.fmt.bufPrint(&buf, ",c={d}", .{cols}) catch return;
+            self.writeRawNoColor(slice);
+        }
+        self.writeRawNoColor(";");
     }
 };
 
@@ -2134,10 +2212,12 @@ fn resolveLocalImagePath(src: []const u8, allocator: Allocator, base_dir: ?[]con
     // Reject remote schemes. A renderer-level prefetch pass can feed
     // http(s) URLs into the renderer via a lookup table as local paths.
     // data: URIs are handled separately in emitImage via direct Kitty
-    // transmission (t=d) to avoid creating temp files.
-    if (bun.strings.startsWith(src, "http://") or
-        bun.strings.startsWith(src, "https://") or
-        bun.strings.startsWith(src, "data:"))
+    // transmission (t=d) to avoid creating temp files. URI schemes are
+    // case-insensitive per RFC 3986 §3.1 — a case-sensitive check would
+    // let `DATA:`/`HTTP:` fall through and waste the decode+stat path.
+    if (bun.strings.startsWithCaseInsensitiveAscii(src, "http://") or
+        bun.strings.startsWithCaseInsensitiveAscii(src, "https://") or
+        bun.strings.startsWithCaseInsensitiveAscii(src, "data:"))
     {
         return null;
     }
@@ -2146,13 +2226,14 @@ fn resolveLocalImagePath(src: []const u8, allocator: Allocator, base_dir: ?[]con
     // percent-decode. RFC 8089 allows `file://localhost/path`
     // (equivalent to `file:///path`) and real-world file URLs
     // contain %XX escapes for spaces and other reserved chars.
+    // Scheme + authority are ASCII case-insensitive per RFC 3986 §3.1.
     var path: []const u8 = src;
-    if (bun.strings.startsWith(src, "file://")) {
+    if (bun.strings.startsWithCaseInsensitiveAscii(src, "file://")) {
         path = src["file://".len..];
         // Drop `localhost` authority — RFC 8089 treats it as identity.
-        if (bun.strings.startsWith(path, "localhost/")) {
+        if (bun.strings.startsWithCaseInsensitiveAscii(path, "localhost/")) {
             path = path["localhost".len..];
-        } else if (bun.strings.eqlComptime(path, "localhost")) {
+        } else if (bun.strings.eqlCaseInsensitiveASCII(path, "localhost", true)) {
             return null;
         }
     }
@@ -2206,14 +2287,63 @@ fn resolveLocalImagePath(src: []const u8, allocator: Allocator, base_dir: ?[]con
 /// Kitty's format codes (`f=100` PNG, `f=24` RGB, `f=32` RGBA) don't
 /// cover JPEG/GIF/WebP binary input.
 fn extractPngDataUrlBase64(src: []const u8) ?[]const u8 {
-    if (!bun.strings.startsWith(src, "data:")) return null;
+    // Scheme match is case-insensitive per RFC 3986 §3.1 so `DATA:`
+    // and `Data:` are also picked up for direct Kitty transmit.
+    if (!bun.strings.startsWithCaseInsensitiveAscii(src, "data:")) return null;
     const comma = bun.strings.indexOfChar(src, ',') orelse return null;
     const header = src[0..comma];
     const payload = src[comma + 1 ..];
-    if (!bun.strings.endsWith(header, ";base64")) return null;
+    // MIME type and its parameters are ASCII case-insensitive per
+    // RFC 2045 §5.1 / RFC 2046 §5.1, so `image/PNG` and `;BASE64`
+    // are equivalent spellings.
+    if (!endsWithCaseInsensitiveAscii(header, ";base64")) return null;
     // Only PNG is losslessly transmittable via t=d,f=100.
-    if (!bun.strings.contains(header, "image/png")) return null;
+    if (!bun.strings.containsCaseInsensitiveASCII(header, "image/png")) return null;
+    // Empty payload (`data:image/png;base64,` with nothing after the
+    // comma) would otherwise return a non-null zero-length slice —
+    // Zig's `?[]const u8` treats that as non-null, so emitKittyImage
+    // Direct would emit a malformed empty APC and skip the camera +
+    // alt + URL fallback entirely. Route it to the fallback instead.
+    if (payload.len == 0) return null;
     return payload;
+}
+
+/// ASCII case-insensitive tail match. `bun.strings` has a case-
+/// insensitive `startsWith` and `contains` but no `endsWith` variant,
+/// so inline a one-shot check here rather than extend the general
+/// string helpers for a single caller.
+fn endsWithCaseInsensitiveAscii(haystack: []const u8, suffix: []const u8) bool {
+    if (haystack.len < suffix.len) return false;
+    const tail = haystack[haystack.len - suffix.len ..];
+    return bun.strings.eqlCaseInsensitiveASCII(tail, suffix, false);
+}
+
+/// Check whether the file at `abs_path` starts with the PNG signature
+/// (8 bytes: 89 50 4E 47 0D 0A 1A 0A). Kitty's `f=100` format code
+/// expects PNG bytes; JPEG/GIF/WebP get rejected and fall through to
+/// the URL-label fallback. `abs_path` does NOT need to be null-
+/// terminated — this copies into a stack buffer before opening.
+fn isPngFile(abs_path: []const u8) bool {
+    // `>=` because `bun.path.z` writes a trailing NUL at `output[len]`,
+    // so a path of exactly MAX_PATH_BYTES would overflow the stack
+    // buffer. Linux PATH_MAX includes the NUL so real paths are always
+    // ≤ MAX_PATH_BYTES-1, but guard defensively here.
+    if (abs_path.len == 0 or abs_path.len >= bun.MAX_PATH_BYTES) return false;
+    var path_buf: bun.PathBuffer = undefined;
+    const path_z = bun.path.z(abs_path, &path_buf);
+    const file = switch (bun.sys.File.open(path_z, bun.O.RDONLY, 0)) {
+        .result => |f| f,
+        .err => return false,
+    };
+    defer file.close();
+    var sig: [8]u8 = undefined;
+    const n = switch (file.read(&sig)) {
+        .result => |amt| amt,
+        .err => return false,
+    };
+    if (n < 8) return false;
+    const png_magic = [_]u8{ 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+    return bun.strings.eql(&sig, &png_magic);
 }
 
 /// Render markdown text to ANSI. Caller owns the returned bytes.
