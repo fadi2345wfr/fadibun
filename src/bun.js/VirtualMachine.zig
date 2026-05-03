@@ -2457,6 +2457,24 @@ pub fn loadEntryPoint(this: *VirtualMachine, entry_path: string) anyerror!*JSInt
                     if (this.pending_internal_promise.?.status() == .pending) {
                         this.eventLoop().autoTick();
                     }
+
+                    // Top-level await with no ref'd handle to resolve it:
+                    // bail so POSIX doesn't burn 100% CPU and Windows doesn't
+                    // hang on `uv_run(NOWAIT)` skipping its loop body. See
+                    // EventLoop.waitForPromiseOrLoopExit for the full rationale
+                    // (and for why this deliberately avoids `isEventLoopAlive`,
+                    // which short-circuits on `unhandled_error_counter != 0`).
+                    if (this.pending_internal_promise.?.status() == .pending and !this.eventLoop().hasAnyHandleWork()) {
+                        // Drain microtasks a user `process.on('unhandledRejection',
+                        // …)` handler may have queued inside `autoTick`'s
+                        // `handleRejectedPromises()` — see waitForPromiseOrLoopExit.
+                        // If the drain runs the continuation that settles the promise,
+                        // re-check and fall through to the loop condition.
+                        this.eventLoop().drainMicrotasksWithGlobal(this.global, this.jsc_vm) catch break;
+                        if (this.pending_internal_promise.?.status() == .pending and !this.eventLoop().hasAnyHandleWork()) {
+                            break;
+                        }
+                    }
                 }
             },
             else => {},
@@ -2467,7 +2485,7 @@ pub fn loadEntryPoint(this: *VirtualMachine, entry_path: string) anyerror!*JSInt
         }
 
         this.eventLoop().performGC();
-        this.waitForPromise(.{ .internal = promise });
+        this.eventLoop().waitForPromiseOrLoopExit(.{ .internal = promise });
     }
 
     return this.pending_internal_promise.?;
