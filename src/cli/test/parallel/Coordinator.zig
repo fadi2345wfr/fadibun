@@ -43,6 +43,10 @@ pub const Coordinator = struct {
     windows_job: if (Environment.isWindows) ?std.os.windows.HANDLE else void =
         if (Environment.isWindows) null else {},
 
+    /// Consecutive pre-`.ready` exits a worker slot tolerates before the
+    /// slot stops respawning. Matches the per-file retry budget (one retry).
+    const max_startup_failures = 2;
+
     fn isDone(this: *const Coordinator) bool {
         return (this.files_done >= this.files.len or this.bailed) and this.live_workers == 0;
     }
@@ -205,7 +209,11 @@ pub const Coordinator = struct {
 
     pub fn onFrame(this: *Coordinator, w: *Worker, kind: Frame.Kind, rd: *Frame.Reader) void {
         switch (kind) {
-            .ready => this.assignWorkOrRetry(w),
+            .ready => {
+                w.reached_ready = true;
+                w.startup_failures = 0;
+                this.assignWorkOrRetry(w);
+            },
             .file_start => _ = rd.u32_(),
             .test_done => {
                 const idx = rd.u32_();
@@ -296,6 +304,11 @@ pub const Coordinator = struct {
         this.live_workers -= 1;
         this.flushCaptured(w);
         var retry_idx: ?u32 = null;
+        // Process spawned but died before the IPC handshake — bad init,
+        // startup segfault, etc. `inflight` is null so the per-file retry
+        // cap below never fires; without the per-slot counter the slot
+        // would respawn forever.
+        const startup_failure = w.inflight == null and !w.reached_ready;
         if (w.inflight) |idx| {
             this.breakDots();
             this.ensureHeader(idx);
@@ -309,10 +322,36 @@ pub const Coordinator = struct {
             }
             Output.flush();
             w.inflight = null;
+        } else if (startup_failure) {
+            w.startup_failures += 1;
+        }
+
+        // `pending_retry` is work too: a mid-file crash may have queued a
+        // retry on this slot whose respawn then died pre-ready; without it
+        // here the retry is abandoned after one startup failure instead of
+        // getting the full `max_startup_failures` budget.
+        const has_work = this.hasUndispatchedFiles() or retry_idx != null or this.pending_retry[w.idx] != null;
+        const can_respawn = !this.bailed and w.startup_failures < max_startup_failures and has_work;
+
+        if (startup_failure) {
+            // Three reasons `can_respawn` is false: budget exhausted, no
+            // work left for this slot, or bailed. Only the first warrants
+            // the red error; the others are benign (another worker stole
+            // the range, or the run is already stopping) and shouldn't
+            // print an alarming "N times" that implies the cap was hit.
+            this.breakDots();
+            if (can_respawn) {
+                Output.prettyError("<r><yellow>⟳<r> test worker {d} exited during startup ({s}), retrying\n", .{ w.idx + 1, @tagName(status) });
+            } else if (w.startup_failures >= max_startup_failures) {
+                Output.prettyError("<r><red>error<r>: test worker {d} exited during startup ({s}) {d} times\n", .{ w.idx + 1, @tagName(status), w.startup_failures });
+            } else {
+                Output.prettyError("<r><d>test worker {d} exited during startup ({s})<r>\n", .{ w.idx + 1, @tagName(status) });
+            }
+            Output.flush();
         }
 
         var respawned = false;
-        if (!this.bailed and (this.hasUndispatchedFiles() or retry_idx != null)) {
+        if (can_respawn) {
             w.ipc.deinit();
             w.out.deinit();
             w.err.deinit();
@@ -320,6 +359,7 @@ pub const Coordinator = struct {
             w.out = .{ .role = .stdout, .worker = w };
             w.err = .{ .role = .stderr, .worker = w };
             w.process = null;
+            w.reached_ready = false;
             if (w.start()) |_| {
                 respawned = true;
                 if (retry_idx) |idx| this.pending_retry[w.idx] = idx;
