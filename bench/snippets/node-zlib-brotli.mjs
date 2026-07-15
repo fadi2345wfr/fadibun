@@ -1,9 +1,9 @@
-import { bench, run } from "../runner.mjs";
-import { brotliCompress, brotliDecompress, createBrotliCompress, createBrotliDecompress } from "node:zlib";
-import { promisify } from "node:util";
-import { pipeline } from "node:stream/promises";
-import { Readable } from "node:stream";
 import { readFileSync } from "node:fs";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { promisify } from "node:util";
+import { brotliCompress, brotliDecompress, createBrotliCompress, createBrotliDecompress } from "node:zlib";
+import { bench, run } from "../runner.mjs";
 
 const brotliCompressAsync = promisify(brotliCompress);
 const brotliDecompressAsync = promisify(brotliDecompress);
